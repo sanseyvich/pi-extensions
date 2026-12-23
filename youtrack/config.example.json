@@ -1,0 +1,5 @@
+{
+  "url": "https://youtrack.example.com",
+  "projects": ["APP"],
+  "allowedProviders": []
+}

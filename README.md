@@ -5,6 +5,7 @@ Extensions for [Pi](https://pi.dev). Each one lives in its own folder with its o
 | Folder | What it does |
 | --- | --- |
 | [gitlab](gitlab/README.md) | Reviews MRs, saves draft comments and runs pipelines in GitLab through glab; asks before every write |
+| [youtrack](youtrack/README.md) | Finds and reads YouTrack tickets, creates a ticket after the user approves it |
 
 ## Install
 
