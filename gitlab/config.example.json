@@ -1,0 +1,17 @@
+{
+  "host": "gitlab.example.com",
+  "projects": ["group/project"],
+  "allowedProviders": [],
+  "language": "English",
+  "maxDiffChars": 16000,
+  "maxFiles": 60,
+  "skipFiles": ["*.lock", "package-lock.json", "pnpm-lock.yaml", "go.sum", "*.min.js", "*.svg", "*.snap"],
+  "checklist": [
+    "Wrong logic: inverted conditions, off-by-one, missing cases",
+    "Null, undefined or empty values that crash the code",
+    "Errors that are ignored or hidden",
+    "Security: injection, missing permission checks, secrets in code or logs",
+    "Resources that are never closed, race conditions",
+    "Breaking changes to a public API or a database schema"
+  ]
+}
