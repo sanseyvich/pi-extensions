@@ -140,11 +140,24 @@ function pages(text: string): string[] {
 	return out;
 }
 
+/** "*" stands for any text. Not a RegExp: the MR author chooses the path, and a crafted one could hang Pi. */
+function matches(path: string, pattern: string): boolean {
+	const [first, ...rest] = pattern.split("*");
+	const last = rest.pop();
+	if (last === undefined) return path === pattern;
+	if (!path.startsWith(first!)) return false;
+	let from = first!.length;
+	for (const part of rest) {
+		const at = path.indexOf(part, from);
+		if (at < 0) return false;
+		from = at + part.length;
+	}
+	return path.length - last.length >= from && path.endsWith(last);
+}
+
+/** A pattern can match the whole path or its end after any slash. */
 function skipped(path: string, patterns: string[]): boolean {
-	return patterns.some((p) => {
-		const re = new RegExp(`(^|/)${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-		return re.test(path);
-	});
+	return patterns.some((p) => matches(path, p) || matches(path, `*/${p}`));
 }
 
 // ---------- Diff ----------
