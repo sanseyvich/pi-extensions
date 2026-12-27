@@ -1,4 +1,4 @@
-# GitLab for Pi, version 1.6
+# GitLab for Pi, version 1.6.1
 
 The model can read MRs, diffs and pipelines. Two things are written to GitLab, and only after you see the full text and type `yes`:
 

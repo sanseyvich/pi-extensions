@@ -1,5 +1,5 @@
 /**
- * GitLab for Pi, version 1.6.
+ * GitLab for Pi, version 1.6.1.
  *
  * /gitlab turns on GitLab mode: the model keeps only the gitlab_* tools until a new session starts.
  * /review <MR number> turns on the same mode and runs a review step by step.
@@ -234,7 +234,8 @@ const SEVERITY = { high: "High", medium: "Medium", low: "Low" };
 
 /** Extracts JSON even when the model adds its reasoning or a ```json fence. */
 function extractJson(text: string): any {
-	const body = text.replace(/^[\s\S]*<\/think>/i, "");
+	// Reasoning comes before the answer. A tag after the start of the JSON is code quoted from the MR, so leave it alone.
+	const body = /^\s*(```\w*\s*)?\{/.test(text) ? text : text.replace(/^[\s\S]*?<\/think>/i, "");
 	const start = body.indexOf("{");
 	const end = body.lastIndexOf("}");
 	if (start < 0 || end <= start) throw new Error("no JSON found");
@@ -732,7 +733,7 @@ export default function (pi: ExtensionAPI) {
 			signal.throwIfAborted();
 			if (answer.stopReason === "error" || answer.stopReason === "aborted") {
 				const reason = answer.errorMessage || "the model did not answer";
-				if (use.switchOff && thought + answered === 0 && /\b(400|422)\b|chat_template|enable_thinking/i.test(reason)) {
+				if (use.switchOff && thought + answered === 0 && /\b(400|422)\b|chat_template|enable_thinking/i.test(reason) && !/context|too long/i.test(reason)) {
 					use.switchOff = false; // the server does not know the extra field
 					throw new Restart();
 				}
