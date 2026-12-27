@@ -1,5 +1,5 @@
 /**
- * YouTrack for Pi, version 1.0: reads tickets, creates a ticket only after the user approves it.
+ * YouTrack for Pi, version 1.1: reads tickets, creates a ticket only after the user approves it.
  *
  * /youtrack turns on YouTrack mode: the model keeps only the three youtrack_* tools until a new session starts.
  * /youtrack APP-123 turns on the same mode and asks the model to summarize that ticket.
@@ -26,6 +26,8 @@ interface Config {
 	host: string;
 	projects: string[];
 	allowedProviders: string[];
+	/** Field values for new tickets, by project ID and field name. */
+	defaults: Record<string, Record<string, string>>;
 }
 
 /** Outside the package, so that updates keep it and it never gets into git. */
@@ -50,11 +52,20 @@ function loadConfig(): Config {
 	for (const p of projects) {
 		if (!/^[\p{L}\p{N}_]+$/u.test(p)) throw new Error(`youtrack.json: "${p}" is not a project ID. Use the part before the dash in APP-123`);
 	}
+	const defaults = raw.defaults ?? {};
+	const isObject = (v: unknown) => typeof v === "object" && v !== null && !Array.isArray(v);
+	if (!isObject(defaults) || !Object.values(defaults).every((d) => isObject(d) && Object.values(d as object).every((v) => typeof v === "string"))) {
+		throw new Error('youtrack.json: "defaults" must look like {"APP": {"Type": "Task"}}');
+	}
+	for (const p of Object.keys(defaults)) {
+		if (!projects.includes(p)) throw new Error(`youtrack.json: "defaults" has project "${p}", which is not in "projects"`);
+	}
 	return {
 		url: url.origin + url.pathname.replace(/\/+$/, ""),
 		host: url.host,
 		projects,
 		allowedProviders: list("allowedProviders"),
+		defaults,
 	};
 }
 
@@ -67,6 +78,9 @@ function clean(text: unknown): string {
 		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, "")
 		.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "");
 }
+
+/** One line, but otherwise unchanged: for text that is both shown to the user and sent to YouTrack. */
+const oneLine = (text: unknown) => clean(text).replace(/\s+/g, " ").trim();
 
 /** For names and titles: one line, without characters that could close our tag or build markup. */
 function inline(text: unknown): string {
@@ -95,6 +109,83 @@ function fieldValue(value: any): string {
 	if (typeof value === "number" && value > 1e11) return day(value);
 	return inline(value);
 }
+
+interface Field {
+	name: string;
+	/** The $type that YouTrack wants when the field is set. */
+	type: string;
+	/** Only for simple fields: integer, float, string, date and time. */
+	simple?: string;
+	required: boolean;
+	/** Empty when the field takes any value or the list is unknown. */
+	options: string[];
+	/** False when YouTrack may have more values than it returned. */
+	complete: boolean;
+}
+
+/** YouTrack returns 42 entries of a list by default, so a list of this length can be cut. */
+const LIST_LIMIT = 42;
+
+/** The model sees names without some characters, so compare names in that form. */
+const nameKey = (name: string) => inline(oneLine(name)).toLowerCase();
+const findName = (names: string[], name: string) => names.find((n) => n === name) ?? names.find((n) => nameKey(n) === nameKey(name));
+
+/** YouTrack describes a project field as "enum[1]" or "date", but wants another type name when the field is set. */
+function toField(raw: any): Field {
+	const id = String(raw.field?.fieldType?.id ?? "");
+	const [, kind = "", count] = id.match(/^(\w+)\[(1|\*)\]$/) ?? [];
+	const known: Record<string, string> = { enum: "Enum", build: "Build", version: "Version", ownedField: "Owned", user: "User", group: "Group" };
+	const single: Record<string, string> = { "state[1]": "State", date: "Date", period: "Period", text: "Text", integer: "Simple", float: "Simple", string: "Simple", "date and time": "Simple" };
+	const prefix = known[kind] ? `${count === "*" ? "Multi" : "Single"}${known[kind]}` : single[id];
+	return {
+		name: String(raw.field?.name ?? ""),
+		type: prefix ? `${prefix}IssueCustomField` : id,
+		simple: id,
+		// A field with a condition is needed only with some values of another field. YouTrack itself decides then.
+		required: raw.canBeEmpty === false && !raw.condition && !raw.defaultValues?.length,
+		options: (raw.bundle?.values ?? []).filter((v: any) => !v.archived).map((v: any) => String(v.name)),
+		complete: (raw.bundle?.values?.length ?? 0) < LIST_LIMIT,
+	};
+}
+
+/** Turns text such as "Graphite" into the value that this type of field takes. Returns the text to show as well. */
+function fieldInput(field: Field, text: string): { shown: string; sent: unknown } {
+	const wrong = (hint: string) => new Error(`"${text}" does not fit the field ${inline(field.name)}. ${hint}`);
+	const pick = (value: string) => {
+		const found = findName(field.options, value);
+		if (!found && field.options.length > 0 && field.complete) throw wrong(untrusted("allowed values", optionList(field)));
+		return found ?? value;
+	};
+	const kind = field.type.replace(/IssueCustomField$/, "");
+	if (kind === "Date" || field.simple === "date and time") {
+		const ms = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T12:00:00Z` : "");
+		// JavaScript turns 2026-02-30 into 2 March.
+		if (Number.isNaN(ms) || new Date(ms).toISOString().slice(0, 10) !== text) throw wrong("Write the date as 2026-01-31.");
+		return { shown: kind === "Date" ? text : `${text} 12:00 UTC`, sent: ms };
+	}
+	if (kind === "Period") return { shown: text, sent: { presentation: text } };
+	if (kind === "Text") return { shown: text, sent: { text } };
+	if (kind === "Simple") {
+		if (field.simple !== "integer" && field.simple !== "float") return { shown: text, sent: text };
+		if (!(field.simple === "integer" ? /^-?\d+$/ : /^-?\d+(\.\d+)?$/).test(text)) throw wrong("A number is needed.");
+		const number = Number(text);
+		if (Math.abs(number) > Number.MAX_SAFE_INTEGER) throw wrong("The number is too large.");
+		return { shown: String(number), sent: number };
+	}
+	const key = kind.endsWith("User") ? "login" : "name";
+	if (kind.startsWith("Multi")) {
+		const whole = findName(field.options, text) !== undefined;
+		const values = (whole ? [text] : text.split(",").map((v) => v.trim()).filter(Boolean)).map(pick);
+		return { shown: values.join(", "), sent: values.map((v) => ({ [key]: v })) };
+	}
+	if (kind === "State" || kind.startsWith("Single")) {
+		const value = pick(text);
+		return { shown: value, sent: { [key]: value } };
+	}
+	throw new Error(`The field ${inline(field.name)} cannot be set from here.`);
+}
+
+const optionList = (field: Field) => cut(field.options.map(inline).join(", "), 1500) + (field.complete ? "" : " (there may be more)");
 
 /** Accepts APP-123, a ticket link (/issue/APP-123/title) or a board link (?issue=APP-123). */
 function parseId(text: string): string | undefined {
@@ -398,18 +489,22 @@ export default function (pi: ExtensionAPI) {
 		 * Pi cuts the top of a dialog that is taller than the terminal, so a long ticket is shown page by page.
 		 * The bar before each line shows what is ticket text, so the text cannot imitate the dialog.
 		 */
-		async function approved(project: string, summary: string, description: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<boolean> {
+		async function approved(project: string, summary: string, fields: string[], description: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<boolean> {
 			const width = Math.max(20, (process.stdout.columns ?? 80) - 6);
 			const height = process.stdout.rows ?? 24;
-			const lines = `Summary: ${summary}\n\n${description || "(no description)"}`
+			const lines = [`Summary: ${summary}`, ...fields, "", description || "(no description)"]
+				.join("\n")
 				.split("\n")
 				.flatMap((line) => (line ? wrapTextWithAnsi(line, width) : [""]))
 				.map((line) => `│ ${line}`);
 			const title = `New ticket in ${project}`;
 			// A typed word instead of a Yes/No list: text typed ahead while the model works must not approve anything.
-			const question = `Create "${inline(summary)}" in ${project}? Type yes to create it. Anything else cancels.`;
-			// 16 and 14 lines are taken by the title, borders, hints and the Pi footer.
-			const fits = lines.length <= height - 16 - wrapTextWithAnsi(question, width).length;
+			const question = `Create "${inline(summary)}" in ${project}?`;
+			const hint = "Type yes and press Enter to create it. Esc or other text cancels.";
+			const retry = "Not created yet: Enter works only after you type yes.";
+			const rows = [question, retry, hint].reduce((sum, line) => sum + wrapTextWithAnsi(line, width).length, 0);
+			// 16 and 14 lines are taken by the title, borders, key hints and the Pi footer.
+			const fits = lines.length <= height - 16 - rows;
 			if (!fits) {
 				const size = height - 14;
 				if (size < 3) throw new Error("The terminal window is too small to show the ticket. Ask the user to make it taller.");
@@ -421,25 +516,94 @@ export default function (pi: ExtensionAPI) {
 					if (choice !== next) return false;
 				}
 			}
-			const answer = await ctx.ui.input(fits ? `${title}\n${lines.join("\n")}\n\n${question}` : question, undefined, { signal, blockedKind: "permission" });
-			return /^(yes|так)$/i.test(answer?.trim() ?? "") && !signal?.aborted;
+			const text = fits ? `${title}\n${lines.join("\n")}\n\n${question}` : question;
+			// An empty Enter is an easy slip, so ask again. The limit is for clients that answer by themselves.
+			for (let attempt = 0; attempt < 5; attempt++) {
+				const answer = await ctx.ui.input(`${text}\n${attempt > 0 ? `${retry}\n` : ""}${hint}`, "yes", { signal, blockedKind: "permission" });
+				if (answer === undefined || signal?.aborted) return false;
+				if (answer.trim()) return /^(yes|так)$/i.test(answer.trim());
+			}
+			return false;
+		}
+
+		/** The fields of a project with their types. Without access to the project settings, takes the types from a recent ticket. */
+		async function projectFields(project: string, wanted: string[], signal?: AbortSignal): Promise<{ fields: Field[]; readable: boolean }> {
+			let readable = true;
+			const settings = await get(
+				`admin/projects/${encodeURIComponent(project)}/customFields`,
+				{ $top: "200", fields: "canBeEmpty,condition(id),defaultValues(id),field(name,fieldType(id)),bundle(values(name,archived))" },
+				signal,
+			).catch((e) => {
+				if (e instanceof UnknownResult) throw e;
+				readable = false;
+				return [];
+			});
+			const fields: Field[] = settings.map(toField);
+			const missing = (name: string) => !fields.some((f) => nameKey(f.name) === nameKey(name));
+			if (wanted.some(missing)) {
+				const recent = await get("issues", { query: `project: ${project} sort by: updated desc`, $top: "10", fields: "project(shortName),customFields(name,projectCustomField(field(fieldType(id))))" }, signal);
+				for (const t of recent.filter((t: any) => allowedProject(t.project?.shortName))) {
+					for (const f of t.customFields ?? []) {
+						if (!missing(String(f.name))) continue;
+						const simple = f.projectCustomField?.field?.fieldType?.id;
+						fields.push({ name: String(f.name), type: String(f.$type), simple, required: false, options: [], complete: false });
+					}
+				}
+			}
+			return { fields, readable };
+		}
+
+		/** Joins the defaults from the config with the values from the model, and checks them before the user sees the dialog. */
+		async function prepareFields(project: string, given: { name: string; value: string }[], signal?: AbortSignal) {
+			const wanted = new Map<string, [name: string, value: string]>();
+			for (const [name, value] of [...Object.entries(config.defaults[project] ?? {}), ...given.map((f) => [f.name, f.value])] as [string, string][]) {
+				if (oneLine(name) && oneLine(value)) wanted.set(nameKey(name), [oneLine(name), oneLine(value)]);
+			}
+			const { fields: known, readable } = await projectFields(project, [...wanted.values()].map(([name]) => name), signal);
+			const lacking = known.filter((f) => f.required && !wanted.has(nameKey(f.name)));
+			if (lacking.length > 0) {
+				const list = lacking.map((f) => `- ${inline(f.name)}${f.options.length > 0 ? `. Allowed: ${optionList(f)}` : ""}`).join("\n");
+				throw new Error(`Nothing was created. Project ${project} needs a value for:\n${untrusted("project fields", list)}\nAsk the user which values to use, then call this tool again with "fields".`);
+			}
+			return [...wanted.values()].map(([name, value]) => {
+				const field = known.find((f) => nameKey(f.name) === nameKey(name));
+				if (!field && !readable) {
+					throw new Error(`Nothing was created. This account cannot read the field settings of ${project}, and recent tickets do not show the field "${name}". Tell the user to check the name, or to ask the YouTrack admin for access to the project.`);
+				}
+				if (!field) {
+					const names = cut(known.map((f) => inline(f.name)).join(", "), 1500);
+					throw new Error(`Nothing was created. Project ${project} has no field "${name}". Its fields:\n${untrusted("project fields", names)}`);
+				}
+				const { shown, sent } = fieldInput(field, value);
+				return { shown: `${oneLine(field.name)}: ${oneLine(shown)}`, sent: { name: field.name, $type: field.type, value: sent } };
+			});
 		}
 
 		/** The only write. It sends exactly the text that the user saw in the dialog. */
-		async function createTicket(project: string, summary: string, description: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<string> {
+		async function createTicket(
+			project: string,
+			summary: string,
+			description: string,
+			given: { name: string; value: string }[],
+			ctx: ExtensionContext,
+			signal?: AbortSignal,
+		): Promise<string> {
 			if (!ctx.hasUI) throw new Error("Creating a ticket needs the user's approval, and this Pi run cannot ask for it. Nothing was created.");
 			// YouTrack wants the internal ID. Asking for it first also shows a missing project before the dialog.
 			const target = await get(`admin/projects/${encodeURIComponent(project)}`, { fields: "id,name,shortName" }, signal);
 			if (!allowedProject(target.shortName)) throw denied(`Project ${project}`);
+			const fields = await prepareFields(project, given, signal);
 
-			if (!(await approved(`${inline(target.shortName)} (${inline(target.name)})`, summary, description, ctx, signal))) {
+			if (!(await approved(`${inline(target.shortName)} (${inline(target.name)})`, summary, fields.map((f) => f.shown), description, ctx, signal))) {
 				return "The user did not approve. Nothing was created. Do not try again, ask the user what to change.";
 			}
 			let made: any;
 			try {
-				made = await request("POST", "issues", { fields: "idReadable" }, { project: { id: target.id }, summary, description }, signal);
+				made = await request("POST", "issues", { fields: "idReadable" }, { project: { id: target.id }, summary, description, customFields: fields.map((f) => f.sent) }, signal);
 			} catch (e) {
-				if (!(e instanceof UnknownResult)) throw e;
+				if (!(e instanceof UnknownResult)) {
+					throw new Error(`${(e as Error).message}\nNothing was created. If a field is required, ask the user for its value and pass it in "fields".`);
+				}
 				throw new Error(`${e.message}. The ticket may exist already. Tell the user to check YouTrack before trying again.`);
 			}
 			const id = inline(made.idReadable);
@@ -461,15 +625,21 @@ export default function (pi: ExtensionAPI) {
 				...projectParam,
 				summary: Type.String({ minLength: 1, maxLength: 200, description: "Short title, one line" }),
 				description: Type.Optional(Type.String({ maxLength: 4000, description: "Details in Markdown" })),
+				fields: Type.Optional(
+					Type.Array(Type.Object({ name: Type.String({ maxLength: 100 }), value: Type.String({ maxLength: 500 }) }), {
+						maxItems: 30,
+						description: 'Other fields, for example [{"name":"Type","value":"Bug"}]. Use only values from the user or from a ticket the user named. Do not guess.',
+					}),
+				),
 			}),
 			async execute(_id, params: any, signal, _update, ctx) {
 				guard(ctx);
 				const project = allowedProject(several ? params.project : config.projects[0]);
 				if (!project) throw denied(`Project ${params.project}`);
-				const summary = clean(params.summary).replace(/\s+/g, " ").trim();
+				const summary = oneLine(params.summary);
 				if (!summary) throw new Error("The summary is empty.");
 				const description = clean(params.description).replace(/\t/g, "    ").replace(/\n\s*\n\s*\n/g, "\n\n").trim();
-				return reply(await createTicket(project, summary, description, ctx, signal));
+				return reply(await createTicket(project, summary, description, params.fields ?? [], ctx, signal));
 			},
 		});
 

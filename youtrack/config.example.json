@@ -1,5 +1,8 @@
 {
   "url": "https://youtrack.example.com",
   "projects": ["APP"],
-  "allowedProviders": []
+  "allowedProviders": [],
+  "defaults": {
+    "APP": { "Type": "Task" }
+  }
 }
