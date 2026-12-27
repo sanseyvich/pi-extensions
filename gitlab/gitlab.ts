@@ -1,5 +1,5 @@
 /**
- * GitLab for Pi, version 1.5.2.
+ * GitLab for Pi, version 1.6.
  *
  * /gitlab turns on GitLab mode: the model keeps only the gitlab_* tools until a new session starts.
  * /review <MR number> turns on the same mode and runs a review step by step.
@@ -27,6 +27,7 @@ interface Config {
 	maxDiffChars: number;
 	maxFiles: number;
 	timeoutSeconds: number;
+	thinking: boolean;
 	skipFiles: string[];
 	checklist: string[];
 }
@@ -61,7 +62,8 @@ function loadConfig(): Config {
 		language: raw.language ?? "English",
 		maxDiffChars: Math.max(2000, Number(raw.maxDiffChars) || 16000),
 		maxFiles: Math.max(1, Number(raw.maxFiles) || 60),
-		timeoutSeconds: Math.max(10, Number(raw.timeoutSeconds) || 300),
+		timeoutSeconds: Math.max(10, Number(raw.timeoutSeconds) || 900),
+		thinking: raw.thinking !== false,
 		skipFiles: list("skipFiles", false),
 		checklist: list("checklist", true),
 	};
@@ -232,7 +234,7 @@ const SEVERITY = { high: "High", medium: "Medium", low: "Low" };
 
 /** Extracts JSON even when the model adds its reasoning or a ```json fence. */
 function extractJson(text: string): any {
-	const body = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+	const body = text.replace(/^[\s\S]*<\/think>/i, "");
 	const start = body.indexOf("{");
 	const end = body.lastIndexOf("}");
 	if (start < 0 || end <= start) throw new Error("no JSON found");
@@ -633,8 +635,8 @@ export default function (pi: ExtensionAPI) {
 
 	// ---------- /review ----------
 
-	/** Enough for a long list of findings. Without a limit, a model that repeats itself never stops. */
-	const MAX_ANSWER_TOKENS = 8192;
+	/** Enough for a long list of findings. A model that repeats itself goes on forever. */
+	const MAX_ANSWER_CHARS = 40000;
 
 	/** The model is too slow or does not stop. Asking the same thing again would only repeat the wait. */
 	class NoAnswer extends Error {}
@@ -645,18 +647,54 @@ export default function (pi: ExtensionAPI) {
 		progress: (text: string) => void;
 	}
 
+	/** The request has to be sent again with other settings. */
+	class Restart extends Error {}
+
+	/** What works for each model, so that only its first request is repeated. */
+	const settings = new Map<string, { switchOff: boolean; greedy: boolean }>();
+
+	/**
+	 * A model may think as long as it needs, within timeoutSeconds. It gets the default sampling of the server then:
+	 * at temperature 0 thinking can repeat itself without end.
+	 * With "thinking": false in the config, the request asks for no thinking. Not every server or model obeys that.
+	 */
 	async function ask(ctx: ExtensionContext, run: Run, title: string, system: string, user: string): Promise<string> {
+		const key = `${ctx.model?.provider}/${ctx.model?.id}`;
+		const use = settings.get(key) ?? { switchOff: !config.thinking, greedy: !config.thinking };
+		settings.set(key, use);
+		for (;;) {
+			try {
+				return await askOnce(ctx, run, title, system, user, use);
+			} catch (e) {
+				// Each restart turns one of the two settings off, so there are at most two.
+				if (!(e instanceof Restart)) throw e;
+			}
+		}
+	}
+
+	async function askOnce(
+		ctx: ExtensionContext,
+		run: Run,
+		title: string,
+		system: string,
+		user: string,
+		use: { switchOff: boolean; greedy: boolean },
+	): Promise<string> {
 		run.signal.throwIfAborted();
 		guard(ctx); // the model could have been switched during the review
+		const model = ctx.model!;
 		const started = Date.now();
 		const limit = new AbortController();
 		const signal = AbortSignal.any([run.signal, limit.signal]);
-		let received = 0;
-		let thinking = false;
+		let thought = 0;
+		let answered = 0;
+		const written = () => `${thought} characters of thinking, ${answered} of the answer`;
 		const tick = () => {
 			const seconds = Math.round((Date.now() - started) / 1000);
-			if (seconds >= config.timeoutSeconds) limit.abort();
-			const state = received === 0 ? "waiting for the model" : `${thinking ? "thinking" : "answering"}, ${received} characters`;
+			if (seconds >= config.timeoutSeconds) {
+				limit.abort(new NoAnswer(`the model did not finish in ${config.timeoutSeconds} s (timeoutSeconds): ${written()}`));
+			}
+			const state = answered ? `answering, ${answered} characters written` : thought ? `thinking, ${thought} characters written` : "waiting for the model";
 			run.progress(`${title} (${seconds} s, ${state})`);
 		};
 		tick();
@@ -667,37 +705,61 @@ export default function (pi: ExtensionAPI) {
 		});
 		aborted.catch(() => {});
 		try {
+			const level = config.thinking ? pi.getThinkingLevel() : "off";
 			const stream = ctx.modelRegistry.streamSimple(
-				ctx.model!,
+				model,
 				{ systemPrompt: system, messages: [{ role: "user", content: user, timestamp: Date.now() }] },
-				{ temperature: 0, maxTokens: Math.min(ctx.model!.maxTokens || MAX_ANSWER_TOKENS, MAX_ANSWER_TOKENS), signal },
+				{
+					signal,
+					...(use.greedy && { temperature: 0 }),
+					...(level !== "off" && { reasoning: level }),
+					...(model.api === "openai-completions" && { onPayload: (payload: any) => adjust(payload, use.switchOff) }),
+				},
 			);
 			const read = async () => {
 				for await (const event of stream) {
-					if (event.type !== "text_delta" && event.type !== "thinking_delta") continue;
-					received += event.delta.length;
-					thinking = event.type === "thinking_delta";
+					if (event.type === "text_delta") answered += event.delta.length;
+					if (event.type === "thinking_delta") thought += event.delta.trim() ? event.delta.length : 0;
+					if (thought > 0 && use.greedy) {
+						use.greedy = false;
+						limit.abort(new Restart());
+					}
+					if (answered > MAX_ANSWER_CHARS) limit.abort(new NoAnswer(`the model did not finish: its answer was cut off. ${written()}`));
 				}
 				return stream.result();
 			};
 			const answer = await Promise.race([read(), aborted]);
 			signal.throwIfAborted();
 			if (answer.stopReason === "error" || answer.stopReason === "aborted") {
-				throw new Error(answer.errorMessage || "the model did not answer");
+				const reason = answer.errorMessage || "the model did not answer";
+				if (use.switchOff && thought + answered === 0 && /\b(400|422)\b|chat_template|enable_thinking/i.test(reason)) {
+					use.switchOff = false; // the server does not know the extra field
+					throw new Restart();
+				}
+				throw new Error(reason);
 			}
 			if (answer.stopReason === "length") {
-				throw new NoAnswer(`the model did not finish: its answer was cut off after ${received} characters`);
+				throw new NoAnswer(`the model did not finish: its answer was cut off. ${written()}`);
 			}
 			return answer.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 		} catch (e) {
 			run.signal.throwIfAborted();
-			if (limit.signal.aborted) {
-				throw new NoAnswer(`the model did not finish in ${config.timeoutSeconds} s (timeoutSeconds), ${received} characters received`);
-			}
+			limit.signal.throwIfAborted();
 			throw e;
 		} finally {
 			clearInterval(timer);
 		}
+	}
+
+	/**
+	 * Thinking counts towards the token limit, so none is sent: the server allows what fits into the context, and
+	 * timeoutSeconds is the bound. Pi switches thinking off by itself only if models.json describes the model as a
+	 * thinking one, so ask through the chat template too. Templates ignore names they do not know.
+	 */
+	function adjust(payload: any, switchOff: boolean) {
+		const { max_tokens: _old, max_completion_tokens: _new, ...rest } = payload;
+		if (!switchOff) return rest;
+		return { ...rest, chat_template_kwargs: { enable_thinking: false, thinking: false, ...rest.chat_template_kwargs } };
 	}
 
 	/** One retry: weaker models often fix the format after a hint. */

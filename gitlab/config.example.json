@@ -5,7 +5,8 @@
   "language": "English",
   "maxDiffChars": 16000,
   "maxFiles": 60,
-  "timeoutSeconds": 300,
+  "timeoutSeconds": 900,
+  "thinking": true,
   "skipFiles": ["*.lock", "package-lock.json", "pnpm-lock.yaml", "go.sum", "*.min.js", "*.svg", "*.snap"],
   "checklist": [
     "Wrong logic: inverted conditions, off-by-one, missing cases",
