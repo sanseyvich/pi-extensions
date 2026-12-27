@@ -1,4 +1,4 @@
-# GitLab for Pi, version 1.4
+# GitLab for Pi, version 1.5.2
 
 The model can read MRs, diffs and pipelines. Two things are written to GitLab, and only after you see the full text and type `yes`:
 
@@ -25,6 +25,7 @@ The extension stays out of the way until you type `/gitlab`, `/review` or `/pipe
 3. Create a token in GitLab: **Edit profile → Access → Personal access tokens → Generate token → Fine-grained token**.
    - Access: only the projects you need.
    - Permissions: **Project: Read**, **Merge Request: Read**, **Pipeline: Read**, **Job: Read**.
+   - On the **User** tab, add **User: Read**. Without it, `glab auth login` in the next step fails with `insufficient_granular_scope`.
    - To save drafts and run MR pipelines, add **Merge Request: Update**.
    - If your project runs branch pipelines instead of MR pipelines, also add **Pipeline: Create**.
    - Expiration: 30–90 days.
@@ -53,11 +54,12 @@ The extension stays out of the way until you type `/gitlab`, `/review` or `/pipe
 
 - `/gitlab` turns on GitLab mode.
 - `/review 123` turns on the same mode and reviews MR 123. With several projects, use `/review team/app 123`.
-  After the report, choose what to do with each finding: save it as a draft, edit it first, or skip it. Then read the whole list and type `yes` to save it. Publish the drafts in GitLab, on the **Changes** tab of the MR.
+  After the report, choose what to do with each finding: save it as a draft, edit it first, or skip it. Then read the whole list, type the word `yes` and press Enter to save it. Enter alone only repeats the question, Esc refuses. Publish the drafts in GitLab, on the **Changes** tab of the MR.
+  While the review runs, you see the file, the time and how much the model has answered. Esc stops it and shows what is ready.
 - `/pipeline 123` asks for permission and runs a pipeline for MR 123. You can also ask the model to do it, and the same dialog appears.
 - Ordinary questions in GitLab mode: "Which MRs are open?", "Why did the pipeline fail in MR 123?".
 
-The review rules are in `checklist` in `~/.pi/agent/gitlab.json`. The more specific they are to your project, the better a weaker model does. If the model runs out of context, lower `maxDiffChars`. `maxFiles` limits the number of files in one review. `language` sets the language of the findings. Run `/reload` after a change.
+The review rules are in `checklist` in `~/.pi/agent/gitlab.json`. The more specific they are to your project, the better a weaker model does. If the model runs out of context, lower `maxDiffChars`. `maxFiles` limits the number of files in one review. `timeoutSeconds` (300 if not set) is the longest wait for one answer from the model. `language` sets the language of the findings. Run `/reload` after a change.
 
 ## Troubleshooting
 
@@ -68,6 +70,8 @@ The review rules are in `checklist` in `~/.pi/agent/gitlab.json`. The more speci
 | `a virtual model can pass it on` | Select the internal model itself, not a virtual model that routes requests |
 | `GitLab rejected the token (401)` | Run `glab auth login` again |
 | `The token lacks a permission (403)` | Add the permission named in the message |
+| `the model did not finish in … s` | The model is slow or repeats itself. If no characters were received, check that the model answers in an ordinary Pi session. If it was still answering, raise `timeoutSeconds` or lower `maxDiffChars` |
+| `its answer was cut off` | The model did not stop by itself. Lower `maxDiffChars`, or try another model |
 | `Not found (404)` | Check the MR number and that the token can access the project |
 
 ## How to check it yourself
